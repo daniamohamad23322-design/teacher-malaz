@@ -1,0 +1,159 @@
+name: Build release AAB and APK
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: '3.12' }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 21 }
+      - run: pip install playwright openpyxl && python -m playwright install --with-deps chromium
+      - name: JS syntax check
+        run: |
+          python - <<'PY'
+          import re,subprocess,sys,tempfile,os
+          h=open('www/index.html',encoding='utf-8').read()
+          bad=0
+          for i,m in enumerate(re.findall(r'<script(?![^>]*src)[^>]*>(.*?)</script>',h,re.S)):
+              f=os.path.join(tempfile.gettempdir(),f's{i}.js'); open(f,'w',encoding='utf-8').write(m)
+              r=subprocess.run(['node','--check',f],capture_output=True,text=True)
+              if r.returncode: print(r.stderr); bad=1
+          sys.exit(bad)
+          PY
+          for f in www/export-kit.js www/export-center.js www/app-bridge.js www/net-status.js www/sw.js; do node --check $f; done
+      - name: Smoke test (24 pages, XSS payloads, JS errors)
+        run: |
+          python tests/smoke.py | tee smoke.txt
+          grep -q "XSS executions: 0" smoke.txt
+          grep -q "errors: 0" smoke.txt
+      - name: Regression tests
+        run: |
+          python tests/regression.py | tee reg.txt
+          ! grep -q "فشل" reg.txt
+          ! grep -q "'errors': \['" reg.txt
+      - name: Export / backup / restore flow (real downloads verified with openpyxl)
+        run: python tests/export_flow.py
+      - name: Extra export sheets (Quran, fund, books, points, seating)
+        run: python tests/export_more.py
+      - name: Native bridge logic (notifications scheduling, back button) + offline banner
+        run: python tests/native_bridge.py
+      - name: Share-app = real APK (Java core compiled with javac on real ZIP fixtures; SHA-256 + byte-identical copy)
+        run: python tests/apk_share_core.py
+      - name: Share-app button flow (native APK share, error messages, browser message, existing file sharing intact)
+        run: python tests/apk_share_js.py
+      - name: Group links (copy + open group, per-section links) and collapsible student cards
+        run: python tests/wa_groups.py
+
+  build:
+    needs: test
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    env:
+      KS_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+      KS_PASS: ${{ secrets.KEYSTORE_PASSWORD }}
+      KS_ALIAS: ${{ secrets.KEY_ALIAS }}
+      KS_KEY_PASS: ${{ secrets.KEY_PASSWORD }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22 }
+      - uses: actions/setup-java@v4
+        with: { distribution: temurin, java-version: 21 }
+      - name: Decide signed release vs debug build
+        id: mode
+        run: |
+          if [ -n "$KS_BASE64" ]; then echo "signed=true" >> "$GITHUB_OUTPUT"; else echo "signed=false" >> "$GITHUB_OUTPUT"; fi
+          if [ "${GITHUB_REF_TYPE}" = "tag" ] && [ -z "$KS_BASE64" ]; then
+            echo "::error::Tag release requires signing secrets (KEYSTORE_BASE64, KEYSTORE_PASSWORD, KEY_ALIAS, KEY_PASSWORD). A debug-signed APK would not update existing installs."
+            exit 1
+          fi
+      - run: npm install
+      - run: npx cap add android
+      - name: Native additions (print plugin, APK share plugin + FileProvider, notifications, back button, permissions)
+        run: bash native/setup.sh
+      - run: npx capacitor-assets generate --android || true
+      - name: Force target/compile SDK 36 and set version
+        run: |
+          sed -i -E 's/(targetSdkVersion *= *)[0-9]+/\136/; s/(compileSdkVersion *= *)[0-9]+/\136/' android/variables.gradle
+          sed -i -E "s/versionCode [0-9]+/versionCode ${{ github.run_number }}/" android/app/build.gradle
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then sed -i -E "s/versionName \"[^\"]*\"/versionName \"${GITHUB_REF_NAME#v}\"/" android/app/build.gradle; fi
+          cat android/variables.gradle
+      - name: Add signing
+        if: steps.mode.outputs.signed == 'true'
+        run: |
+          echo "$KS_BASE64" | base64 -d > android/app/release.keystore
+          cat >> android/app/build.gradle <<'GRADLE'
+
+          android {
+              signingConfigs {
+                  release {
+                      storeFile file("release.keystore")
+                      storePassword System.getenv("KS_PASS")
+                      keyAlias System.getenv("KS_ALIAS")
+                      keyPassword System.getenv("KS_KEY_PASS")
+                  }
+              }
+              buildTypes {
+                  release {
+                      signingConfig signingConfigs.release
+                  }
+              }
+          }
+          GRADLE
+      - run: npx cap sync android
+      - name: Build (signed release APK+AAB, or debug APK when no secrets)
+        working-directory: android
+        run: |
+          chmod +x gradlew
+          if [ "${{ steps.mode.outputs.signed }}" = "true" ]; then
+            ./gradlew assembleRelease bundleRelease
+          else
+            ./gradlew assembleDebug
+          fi
+      - name: Verify built APK contains the real APK-share feature
+        run: |
+          if [ "${{ steps.mode.outputs.signed }}" = "true" ]; then APK=$(ls android/app/build/outputs/apk/release/*.apk | head -1); else APK=$(ls android/app/build/outputs/apk/debug/*.apk | head -1); fi
+          python3 tests/verify_built_apk.py "$APK" | tee apk-verify.txt
+      - name: Collect files
+        run: |
+          mkdir -p dist
+          NAME="malaz-${GITHUB_REF_NAME//\//-}-${{ github.run_number }}"
+          if [ "${{ steps.mode.outputs.signed }}" = "true" ]; then
+            cp android/app/build/outputs/apk/release/*.apk "dist/${NAME}.apk"
+            cp android/app/build/outputs/bundle/release/*.aab "dist/${NAME}.aab"
+          else
+            cp android/app/build/outputs/apk/debug/*.apk "dist/${NAME}-debug.apk"
+          fi
+          ls -la dist
+          (cd dist && sha256sum *.apk | tee SHA256SUMS.txt)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: malaz-android
+          path: dist/*
+
+  release:
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: malaz-android
+          path: dist
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: dist/*
+          generate_release_notes: true

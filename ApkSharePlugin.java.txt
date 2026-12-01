@@ -1,0 +1,132 @@
+package __PKG__;
+
+import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.Context;
+import android.content.Intent;
+import android.content.pm.ApplicationInfo;
+import android.content.pm.PackageInfo;
+import android.content.pm.PackageManager;
+import android.net.Uri;
+import android.os.Build;
+
+import androidx.core.content.FileProvider;
+
+import com.getcapacitor.JSObject;
+import com.getcapacitor.Plugin;
+import com.getcapacitor.PluginCall;
+import com.getcapacitor.PluginMethod;
+import com.getcapacitor.annotation.CapacitorPlugin;
+
+import java.io.File;
+
+/**
+ * يشارك ملف APK الحقيقي المثبَّت حالياً (ApplicationInfo.sourceDir) عبر قائمة المشاركة الأصلية.
+ * الخطوات: فحص أن التثبيت غير مقسّم ← نسخ إلى cache/shared_apk مع التحقق (ZIP + manifest + dex + SHA-256)
+ * ← تحقق من النظام (PackageManager.getPackageArchiveInfo: نفس الحزمة ونفس رقم الإصدار)
+ * ← FileProvider ← ACTION_SEND بنوع application/vnd.android.package-archive مع صلاحية قراءة مؤقتة.
+ */
+@CapacitorPlugin(name = "ApkShare")
+public class ApkSharePlugin extends Plugin {
+
+    private static final String SHARE_DIR = "shared_apk";
+    private volatile boolean busy = false;
+
+    @SuppressWarnings("deprecation")
+    private static long versionCodeOf(PackageInfo p) {
+        return Build.VERSION.SDK_INT >= 28 ? p.getLongVersionCode() : p.versionCode;
+    }
+
+    @PluginMethod
+    public void shareInstalledApk(final PluginCall call) {
+        if (busy) {
+            call.reject("Another APK share is in progress", "BUSY");
+            return;
+        }
+        busy = true;
+        final String title = call.getString("title", "ملاذ المعلم");
+        final String text = call.getString("text", "");
+        final String dialogTitle = call.getString("dialogTitle", "مشاركة التطبيق");
+        new Thread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    prepareAndShare(call, title, text, dialogTitle);
+                } catch (ApkShareCore.ApkException e) {
+                    call.reject(e.getMessage(), e.code);
+                } catch (Throwable t) {
+                    call.reject("APK share failed: " + t.getMessage(), "SHARE_FAILED");
+                } finally {
+                    busy = false;
+                }
+            }
+        }).start();
+    }
+
+    private void prepareAndShare(final PluginCall call, String title, String text, String dialogTitle)
+            throws ApkShareCore.ApkException, PackageManager.NameNotFoundException {
+        final Context ctx = getContext();
+        final PackageManager pm = ctx.getPackageManager();
+        final String pkg = ctx.getPackageName();
+        ApplicationInfo ai = ctx.getApplicationInfo();
+
+        if (ApkShareCore.hasSplits(ai.splitSourceDirs)) {
+            throw new ApkShareCore.ApkException("SPLIT_APK",
+                    "Installed as split APKs (App Bundle); base.apk alone is not installable");
+        }
+
+        PackageInfo self = pm.getPackageInfo(pkg, 0);
+        String versionName = self.versionName != null ? self.versionName : "1";
+
+        File dir = new File(ctx.getCacheDir(), SHARE_DIR);
+        ApkShareCore.cleanDir(dir);
+        File dst = new File(dir, ApkShareCore.safeFileName("malaz-teacher-" + versionName + ".apk"));
+        ApkShareCore.Result r = ApkShareCore.copyAndVerify(new File(ai.sourceDir), dst);
+
+        // تحقق النظام نفسه من أن النسخة قابلة للتحليل كحزمة لنفس التطبيق ونفس الإصدار
+        PackageInfo arch = pm.getPackageArchiveInfo(dst.getAbsolutePath(), 0);
+        if (arch == null || !pkg.equals(arch.packageName) || versionCodeOf(arch) != versionCodeOf(self)) {
+            //noinspection ResultOfMethodCallIgnored
+            dst.delete();
+            throw new ApkShareCore.ApkException("INVALID_APK",
+                    "System could not parse the copied APK as this app and version");
+        }
+
+        Uri uri = FileProvider.getUriForFile(ctx, pkg + ".apkshare", dst);
+
+        Intent send = new Intent(Intent.ACTION_SEND);
+        send.setType(ApkShareCore.MIME);
+        send.putExtra(Intent.EXTRA_STREAM, uri);
+        send.putExtra(Intent.EXTRA_SUBJECT, title);
+        if (text != null && text.length() > 0) send.putExtra(Intent.EXTRA_TEXT, text);
+        send.setClipData(ClipData.newRawUri(dst.getName(), uri));
+        send.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+
+        final Intent chooser = Intent.createChooser(send, dialogTitle);
+        chooser.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+
+        final JSObject res = new JSObject();
+        res.put("shared", true);
+        res.put("fileName", dst.getName());
+        res.put("size", r.size);
+        res.put("sha256", r.sha256);
+        res.put("mimeType", ApkShareCore.MIME);
+        res.put("packageName", pkg);
+        res.put("versionName", versionName);
+        res.put("versionCode", versionCodeOf(self));
+
+        getActivity().runOnUiThread(new Runnable() {
+            @Override
+            public void run() {
+                try {
+                    getActivity().startActivity(chooser);
+                    call.resolve(res);
+                } catch (ActivityNotFoundException e) {
+                    call.reject("No app can receive the APK", "NO_SHARE_TARGET");
+                } catch (Exception e) {
+                    call.reject("Could not open share sheet: " + e.getMessage(), "SHARE_FAILED");
+                }
+            }
+        });
+    }
+}

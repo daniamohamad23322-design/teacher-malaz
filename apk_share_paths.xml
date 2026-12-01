@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<paths>
+    <!-- مجلد نسخة APK المؤقتة فقط (cache/shared_apk) — لا يُكشف أي مسار آخر -->
+    <cache-path name="shared_apk" path="shared_apk/" />
+</paths>

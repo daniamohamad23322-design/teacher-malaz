@@ -1,0 +1,150 @@
+package __PKG__;
+
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
+import java.security.MessageDigest;
+import java.util.Enumeration;
+import java.util.zip.ZipEntry;
+import java.util.zip.ZipException;
+import java.util.zip.ZipFile;
+
+/**
+ * منطق التحقق من ملف APK ونسخه — جافا صرف (بلا أي استيراد من أندرويد)
+ * حتى يمكن اختباره خارج الجهاز (tests/apk_share_core.py) بنفس الملف الذي يُبنى داخل التطبيق.
+ * رسائل الاستثناء تقنية (إنجليزية)؛ الرسائل العربية للمستخدم تُعرَض من app-bridge.js حسب الرمز code.
+ */
+public final class ApkShareCore {
+    public static final String MIME = "application/vnd.android.package-archive";
+
+    private ApkShareCore() {}
+
+    public static final class ApkException extends Exception {
+        public final String code;
+        public ApkException(String code, String message) { super(message); this.code = code; }
+    }
+
+    public static final class Result {
+        public final long size;
+        public final String sha256;
+        public Result(long size, String sha256) { this.size = size; this.sha256 = sha256; }
+    }
+
+    /** إن كان التطبيق مثبّتاً من حزم مقسّمة (App Bundle) فملف base.apk وحده لا يُثبَّت. */
+    public static boolean hasSplits(String[] splitSourceDirs) {
+        return splitSourceDirs != null && splitSourceDirs.length > 0;
+    }
+
+    public static String safeFileName(String name) {
+        String n = name == null ? "" : name.replaceAll("[^A-Za-z0-9._-]", "_");
+        if (n.length() == 0 || n.equals(".apk")) n = "malaz-teacher.apk";
+        if (!n.toLowerCase().endsWith(".apk")) n = n + ".apk";
+        return n;
+    }
+
+    /** يحذف نسخ APK المؤقتة القديمة من مجلد المشاركة. */
+    public static void cleanDir(File dir) {
+        File[] files = dir == null ? null : dir.listFiles();
+        if (files == null) return;
+        for (File f : files) { if (f.isFile()) { //noinspection ResultOfMethodCallIgnored
+            f.delete(); } }
+    }
+
+    private static String hex(byte[] b) {
+        StringBuilder sb = new StringBuilder(b.length * 2);
+        for (byte x : b) sb.append(String.format("%02x", x & 0xff));
+        return sb.toString();
+    }
+
+    private static String sha256Of(File f) throws IOException {
+        try (InputStream in = new FileInputStream(f)) {
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            byte[] buf = new byte[64 * 1024];
+            int n;
+            while ((n = in.read(buf)) > 0) md.update(buf, 0, n);
+            return hex(md.digest());
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IOException(e);
+        }
+    }
+
+    /** يتأكد أن الملف APK سليم الشكل: ZIP حقيقي يحوي AndroidManifest.xml وclasses*.dex. */
+    public static Result verify(File apk) throws ApkException {
+        if (apk == null || !apk.isFile()) throw new ApkException("NOT_FOUND", "APK file not found");
+        if (!apk.canRead()) throw new ApkException("NOT_READABLE", "APK file is not readable");
+        long len = apk.length();
+        if (len <= 0) throw new ApkException("EMPTY_FILE", "APK file is empty");
+        try (InputStream in = new FileInputStream(apk)) {
+            byte[] m = new byte[4];
+            int got = 0, r;
+            while (got < 4 && (r = in.read(m, got, 4 - got)) > 0) got += r;
+            if (got < 4 || m[0] != 'P' || m[1] != 'K' || m[2] != 3 || m[3] != 4)
+                throw new ApkException("NOT_ZIP", "File is not a ZIP/APK archive");
+        } catch (IOException e) {
+            throw new ApkException("IO_ERROR", "Cannot read APK: " + e.getMessage());
+        }
+        boolean manifest = false, dex = false;
+        ZipFile zf = null;
+        try {
+            zf = new ZipFile(apk);
+            Enumeration<? extends ZipEntry> en = zf.entries();
+            while (en.hasMoreElements()) {
+                String name = en.nextElement().getName();
+                if ("AndroidManifest.xml".equals(name)) manifest = true;
+                else if (name.matches("classes[0-9]*\\.dex")) dex = true;
+            }
+        } catch (ZipException e) {
+            throw new ApkException("CORRUPT_ZIP", "APK archive is corrupt: " + e.getMessage());
+        } catch (IOException e) {
+            throw new ApkException("CORRUPT_ZIP", "APK archive cannot be read: " + e.getMessage());
+        } finally {
+            if (zf != null) { try { zf.close(); } catch (IOException ignore) {} }
+        }
+        if (!manifest) throw new ApkException("NO_MANIFEST", "APK has no AndroidManifest.xml");
+        if (!dex) throw new ApkException("NO_DEX", "APK has no classes.dex");
+        try {
+            return new Result(len, sha256Of(apk));
+        } catch (IOException e) {
+            throw new ApkException("IO_ERROR", "Cannot hash APK: " + e.getMessage());
+        }
+    }
+
+    /**
+     * ينسخ ملف APK كما هو بايتاً ببايت إلى dst ثم يعيد التحقق من النسخة ويقارن SHA-256 مع الأصل.
+     * أي فرق ← يُحذف الناتج ويُرمى COPY_MISMATCH (لا نشارك أبداً ملفاً غير مطابق).
+     */
+    public static Result copyAndVerify(File src, File dst) throws ApkException {
+        Result s = verify(src);
+        File dir = dst.getParentFile();
+        if (dir != null && !dir.isDirectory() && !dir.mkdirs() && !dir.isDirectory())
+            throw new ApkException("IO_ERROR", "Cannot create share directory");
+        File tmp = new File(dir, dst.getName() + ".part");
+        boolean done = false;
+        try {
+            try (InputStream in = new FileInputStream(src); FileOutputStream out = new FileOutputStream(tmp)) {
+                byte[] buf = new byte[64 * 1024];
+                int n;
+                while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
+                out.flush();
+                out.getFD().sync();
+            }
+            if (dst.exists() && !dst.delete()) throw new ApkException("IO_ERROR", "Cannot replace old APK copy");
+            if (!tmp.renameTo(dst)) throw new ApkException("IO_ERROR", "Cannot finalize APK copy");
+            done = true;
+        } catch (IOException e) {
+            throw new ApkException("IO_ERROR", "Copy failed (storage full?): " + e.getMessage());
+        } finally {
+            if (!done) { //noinspection ResultOfMethodCallIgnored
+                tmp.delete(); }
+        }
+        Result d = verify(dst);
+        if (d.size != s.size || !d.sha256.equals(s.sha256)) {
+            //noinspection ResultOfMethodCallIgnored
+            dst.delete();
+            throw new ApkException("COPY_MISMATCH", "Copied APK differs from the installed APK");
+        }
+        return d;
+    }
+}

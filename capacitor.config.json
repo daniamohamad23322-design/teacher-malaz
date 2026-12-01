@@ -1,0 +1,9 @@
+{
+  "appId": "com.malaz.teacher.app",
+  "appName": "ملاذ المعلم",
+  "webDir": "www",
+  "backgroundColor": "#0F172A",
+  "android": {
+    "allowMixedContent": false
+  }
+}
